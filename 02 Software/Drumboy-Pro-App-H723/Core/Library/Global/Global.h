@@ -7,6 +7,7 @@
 #include <random>
 
 #include "FileFormat.h"
+#include "Quantize.h"
 #include "Lfo.h"
 #include "MCP23017.h"
 #include "Autosave.h"
@@ -19,6 +20,11 @@
 #include "SampleView.h"
 #include "DubMix.h"
 #include "DubView.h"
+#include "Generator.h"
+#include "GeneratorView.h"
+#include "GeneratorScreens.h"
+#include "QuantizeView.h"
+#include "QuantizeScreens.h"
 #include "NoteView.h"
 #include "Pan.h"
 #include "UndoLog.h"
@@ -41,7 +47,7 @@
 ////////////////////////////////////////////////////////////////////////////////
 
 const uint8_t kVersionMajor                         = 0x01;
-const uint8_t kVersionMinor                         = 0x10;  // V1.16, as FW_VERSION_MINOR in Version.h (read by Firmware/make_sd_package.py)
+const uint8_t kVersionMinor                         = 0x13;  // V1.19, as FW_VERSION_MINOR in Version.h (read by Firmware/make_sd_package.py)
 
 ////////////////////////////////////////////////////////////////////////////////
 /* Application Address -------------------------------------------------------*/
@@ -91,24 +97,7 @@ ALWAYSINLINE float softClip(float x) {
     return x * (1.5f - 0.5f * x * x);
 }
 
-ALWAYSINLINE float softKneeClip(float x) {
-    // Threshold where saturation begins (66% of scale)
-    const float kThreshold = 0.6666666667f;
-    float absX = fabsf(x);
-    if (absX <= kThreshold) {
-        return x;
-    }
-
-    // Non-linear saturation curve for the "knee"
-    if (absX > 1.25f) {
-        return (x > 0) ? 1.0f : -1.0f;
-    }
-
-    // Polynomial approximation to smoothly compress 0.66 -> 1.0
-    float saturated = (absX - kThreshold) / (1.25f - kThreshold);
-    float val = kThreshold + (1.25f - kThreshold) * (saturated - 0.3333333333f * saturated * saturated * saturated);
-    return (x > 0) ? val : -val;
-}
+// softKneeClip, finiteOrZero, quantize24, foldSignal and overdriveShape are in DspMath.h.
 
 template <typename T, int N>
 int size(T (&a)[N]) {
@@ -123,8 +112,22 @@ void swap(T& a, T& b) {
 }
 
 #include "Util.h"     // clamp()
+#include "DspMath.h"  // soft clip, bit depth reduction, wavefolder, overdrive curve
 #include "PingPong.h"  // ping-pong echo
+#include "SamplePool.h"  // the sample memory pool (up to 20 s per sample)
 #include "Routing.h"  // RouteNode, routing helpers
+
+// Publishes values that the audio interrupt reads together (the coefficients of one biquad): interrupts
+// are off for the few stores inside the scope, so no audio block runs with half old and half new
+// coefficients (a mix of two stable filters can ring or click). Keep the scope to plain stores: no
+// maths, no calls.
+struct IrqGuard {
+    uint32_t primask;
+    IrqGuard() : primask(__get_PRIMASK()) { __disable_irq(); }
+    ~IrqGuard() { __set_PRIMASK(primask); }
+    IrqGuard(const IrqGuard&) = delete;
+    IrqGuard& operator=(const IrqGuard&) = delete;
+};
 
 template <typename T>
 int sgn(T val) {
@@ -355,13 +358,14 @@ const uint32_t kSampleByteSize                      = kSampleSize * 4;
 
 const uint8_t kSampleSectorLibrarySize              = 15;
 
-// A stereo sample keeps its two channels in one slot as two planes: the left channel at the start of
-// the slot, the right one half a slot later. Half the length (2.7 s), the same memory, 32-bit float.
-const uint32_t kStereoSampleSize                    = kSampleSize / 2;
-const uint32_t kStereoPlaneBytes                    = kStereoSampleSize * 4;
-
+// One loaded sample. The sectors are the fifteen descriptors; the memory comes from the pool
+// (SamplePool.h): address and bytes say where it is. A stereo sample has two planes of planeBytes
+// each (the right one planeBytes after the left); a mono sample has planeBytes 0.
 struct SampleSector {
-    bool stereo = false;                            // two planes (kStereoPlaneBytes apart)
+    uint32_t address = 0;                           // first byte in the SDRAM
+    uint32_t bytes = 0;                             // the whole block (both planes)
+    uint32_t planeBytes = 0;                        // 0 = mono
+    bool stereo = false;
     bool active = false;
     uint8_t layer = 0;
     uint32_t size = 0;
@@ -430,6 +434,15 @@ struct StereoDsp {
     bool layerStereo[10];                           // which layers did this block
 };
 extern StereoDsp stereoDsp;
+
+// Generator voices and the hiss bed (Generator.h): DTCM RAM, zeroed in main().
+struct GenDsp {
+    GenVoice voice[10];
+    HissBed hiss;
+    float hissL[I2S_BLOCK_SIZE];
+    float hissR[I2S_BLOCK_SIZE];
+};
+extern GenDsp genDsp;
 
 #define RAM_VIEW_SCRATCH_ADDRESS                    0xC0FF3000u
 static_assert((RAM_VIEW_SCRATCH_ADDRESS >= 0xC0FF2EA4u) && (RAM_VIEW_SCRATCH_ADDRESS + 4096u <= 0xC0FFFFF0u), "view scratch must fit the free tail of the SDRAM");
@@ -540,6 +553,9 @@ struct Sd {
     volatile bool detect                            = false;
     volatile bool ready                             = false;
     volatile bool getLibrary                        = false;
+    volatile bool removedFlag                       = false;  // the detect line stayed high: the main loop closes the file, unmounts and re-initialises
+    volatile uint8_t lostCount                      = 0;      // consecutive checks of the detect line that found no card (debounce)
+    volatile uint32_t lostMs                        = 0;      // HAL_GetTick() when the card was lost, or the driver gave up on it
     char label[32]                                  = "";
     DWORD serial                                    = 0;
     DWORD serialTemp                                = 0;
@@ -658,6 +674,9 @@ const RGB16Color GRAY_95                            = 0xF79E;
 
 /*----------------------------------------------------------------------------*/
 
+static_assert((kGsBlack == BLACK) && (kGsWhite == WHITE) && (kGsYellow == YELLOW) && (kGsGreen == GREEN) && (kGsCyan == CYAN) && (kGsMagenta == MAGENTA) &&
+                  (kGsGray25 == GRAY_25) && (kGsGray50 == GRAY_50) && (kGsGray75 == GRAY_75),
+              "GeneratorScreens.h uses the colours of Global.h");
 const RGB16Color kLayerColorPalette[]               = {WHITE, GRAY_75, WHITE, GRAY_75, WHITE, GRAY_75, WHITE, GRAY_75, WHITE, GRAY_75};
 
 const RGB16Color kBeatSelectedColor                 = MAGENTA;
@@ -778,6 +797,7 @@ const uint16_t kLayerBoxHeight                      = 10;
 const uint16_t kLayerLineX                          = 20;
 const uint16_t kLayerLineY[10][2]                   = {{130, 161}, {161, 192}, {192, 223}, {223, 254}, {254, 285}, {285, 316}, {316, 347}, {347, 378}, {378, 409}, {409, 440}};
 const uint16_t kLayerLineWidth                      = 920;
+static_assert((kGsAreaX == kLayerLineX) && (kGsAreaW == kLayerLineWidth), "GeneratorScreens.h draws in the lane area");
 
 const uint16_t kLayerTextY[10]                      = {141, 172, 203, 234, 265, 296, 327, 358, 389, 420};
 const uint16_t kLayerTextNumberX                    = 30;
@@ -922,6 +942,9 @@ const char kHeaderMidiOut[]                         = "MIDI OUT  ";
 const char kHeaderMix[]                             = "MIX       ";
 const char kHeaderNew[]                             = "NEW       ";
 const char kHeaderPan[]                             = "PAN       ";
+const char kHeaderGen[]                             = "GEN       ";
+const char kHeaderGenLength[]                       = "LENGTH    ";
+const char kHeaderGenSweep[]                        = "SWEEP     ";
 const char kHeaderPattern[]                         = "PATTERN   ";
 const char kHeaderPhase[]                           = "PHASE     ";
 const char kHeaderPitch[]                           = "PITCH     ";
@@ -938,6 +961,7 @@ const char kHeaderResonance[]                       = "RESONANCE";
 const char kHeaderProbability[]                     = "PROB      ";
 const char kHeaderQfactor[]                         = "Q-FACTOR  ";
 const char kHeaderQuantize[]                        = "QUANTIZE  ";
+const char kHeaderQuantizeStrength[]                = "STRENGTH  ";
 const char kHeaderSample[]                          = "SAMPLE    ";
 const char kHeaderSave[]                            = "SAVE      ";
 const char kHeaderSize[]                            = "SIZE      ";
@@ -1308,6 +1332,13 @@ typedef enum {
     ENC_DUB_FX                                      = 0x8A,
     ENC_DUB_WIDTH                                   = 0x8B,
 
+    ENC_INST_2_GEN                                  = 0x8C,  // layer GEN (page 3, Generator.h): a generator instead of the sample
+    ENC_DUB_HISS                                    = 0x8D,  // DUB page 2: the hiss bed (Generator.h)
+    ENC_DUB_HISSLEVEL                               = 0x8E,
+    ENC_DUB_HISSTONE                                = 0x8F,
+    ENC_DUB_HISSDUCK                                = 0x90,
+    ENC_RHYTHM_STRENGTH                             = 0x91,  // RHYTHM page, the fifth field: the quantize strength
+
     kEncoderFuncCount                                        // table size check
 } EncoderFunc;
 
@@ -1323,7 +1354,7 @@ const EncoderFunc encoderLocalFunction[][8] = {
     // MIXER_MENU = 0x04
     {ENC_MIXER_MASTERVOLUME, ENC_MIXER_HPVOLUME, ENC_MIXER_LOVOLUME, ENC_MIXER_LIVOLUME, ENC_MIXER_LIMIXERIN, ENC_MIXER_PAN, ENC_MIXER_LIMITER, ENC_MIXER_NORMALIZE},
     // RHYTHM_MENU = 0x05
-    {ENC_RHYTHM_TEMPO, ENC_RHYTHM_MEASURE, ENC_RHYTHM_BAR, ENC_RHYTHM_QUANTIZE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE},
+    {ENC_RHYTHM_TEMPO, ENC_RHYTHM_MEASURE, ENC_RHYTHM_BAR, ENC_RHYTHM_QUANTIZE, ENC_RHYTHM_STRENGTH, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE},
     // METRO_MENU = 0x06
     {ENC_METRO_ACTIVE, ENC_METRO_PRECOUNT, ENC_METRO_SAMPLE, ENC_METRO_VOLUME, ENC_METRO_PREVIEW, ENC_METRO_PREVIEW_LEVEL, ENC_METRO_AUTOSAVE, ENC_FNC_NONE},
     // IO_MENU = 0x07
@@ -1347,7 +1378,7 @@ const EncoderFunc encoderLocalFunction[][8] = {
     // LAYER_INST_1_MENU = 0x10
     {ENC_INST_1_INST, ENC_INST_1_SAMPLE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_INST_1_START, ENC_INST_1_END, ENC_INST_1_TIMING, ENC_INST_1_PROB},
     // LAYER_INST_2_MENU = 0x11
-    {ENC_INST_2_INST, ENC_INST_2_SAMPLE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_INST_2_OUT, ENC_INST_2_STYLE, ENC_INST_2_PAN, ENC_FNC_NONE},
+    {ENC_INST_2_INST, ENC_INST_2_SAMPLE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_INST_2_OUT, ENC_INST_2_STYLE, ENC_INST_2_PAN, ENC_INST_2_GEN},
     // LAYER_SONG_MENU = 0x12
     // Tabs 2-3 hold the fill graph.
     {ENC_SONG_FILL, ENC_SONG_PATTERN, ENC_FNC_NONE, ENC_FNC_NONE, ENC_SONG_TIMING, ENC_SONG_VELOCITY, ENC_SONG_MOVE, ENC_SONG_SHIFT},
@@ -1372,6 +1403,9 @@ const EncoderFunc encoderLocalFunction[][8] = {
 // DUB page 2 (the next step in the MIXER cycle): the selected strip's pan and FX send on the top row,
 // the echo's width on the bottom row.
 const EncoderFunc kDubPage2Function[8] = {ENC_DUB_PAN, ENC_DUB_FX, ENC_FNC_NONE, ENC_FNC_NONE, ENC_DUB_WIDTH, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE};
+// DUB page 3, HISS (Generator.h; the lane area shows the bed, GeneratorView.h): type, level, tone and ducking.
+const EncoderFunc kDubPage3Function[8] = {ENC_DUB_HISS, ENC_DUB_HISSLEVEL, ENC_DUB_HISSTONE, ENC_DUB_HISSDUCK, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE};
+const uint8_t kDubPageHiss = 2;  // dubPage of the HISS page (0 and 1 are the desk)
 
 struct EncoderFuncData {
     EncoderFunc function;
@@ -1550,7 +1584,14 @@ const EncoderFuncData kEncoderFuncDataLibrary[] = {
 
     {ENC_DUB_PAN,             ENC_RES_M, "PAN       ", "DUB   ", "   ", false},
     {ENC_DUB_FX,              ENC_RES_M, "FX SEND   ", "DUB   ", "  %", false},
-    {ENC_DUB_WIDTH,           ENC_RES_M, "ECHO WIDTH", "DUB   ", "  %", false}
+    {ENC_DUB_WIDTH,           ENC_RES_M, "ECHO WIDTH", "DUB   ", "  %", false},
+
+    {ENC_INST_2_GEN,          ENC_RES_S, "GEN       ", "LAYER ", "   ", false},
+    {ENC_DUB_HISS,            ENC_RES_S, "HISS      ", "DUB   ", "   ", false},
+    {ENC_DUB_HISSLEVEL,       ENC_RES_M, "HISS LEVEL", "DUB   ", "  %", false},
+    {ENC_DUB_HISSTONE,        ENC_RES_M, "HISS TONE ", "DUB   ", "  %", false},
+    {ENC_DUB_HISSDUCK,        ENC_RES_M, "HISS DUCK ", "DUB   ", "  %", false},
+    {ENC_RHYTHM_STRENGTH,     ENC_RES_M, "STRENGTH  ", "RHY   ", "  %", false}
 };
 
 static_assert(sizeof(kEncoderFuncDataLibrary) / sizeof(kEncoderFuncDataLibrary[0]) == kEncoderFuncCount, "kEncoderFuncDataLibrary is indexed by EncoderFunc: one entry per value");
@@ -1707,6 +1748,7 @@ typedef enum {
     ALERT_OVERWRITEDRUMKIT                          = 0x0F,
     ALERT_MISSINGSAMPLE                             = 0x10,
     ALERT_MISSINGSAMPLES                            = 0x11,
+    ALERT_SAMPLEMEMORY                              = 0x7F,  // the sample pool has no room for the sample
     ALERT_LOADSUCCESS                               = 0x12,
     ALERT_LOADERROR                                 = 0x13,
     ALERT_SAVESUCCESS                               = 0x14,
@@ -1735,6 +1777,7 @@ const char kAlertTextClearDrumkit[]                 = "CLEAR DRUMKIT?";
 const char kAlertTextOverwriteDrumkit[]             = "OVERWRITE DRUMKIT?";
 const char kAlertTextMissingSample[]                = "MISSING SAMPLE";
 const char kAlertTextMissingSamples[]               = "MISSING SAMPLES";
+const char kAlertTextSampleMemory[]                 = "SAMPLE MEMORY FULL";
 
 const char kAlertTextLoadSuccess[]                  = "LOAD -> SUCCESS";
 const char kAlertTextLoadError[]                    = "LOAD -> ERROR";
@@ -2253,12 +2296,16 @@ const uint8_t kMaxBar                               = 12;
 const uint8_t kMaxSongMeasureTotal                  = 80;
 
 const uint8_t kMinQuantize                          = 0;
-const uint8_t kMaxQuantize                          = 6;
+const uint8_t kMaxQuantize                          = kQuantizeGridCount - 1;  // the grids of Quantize.h: straight, triplet, mixed and OFF
+const uint8_t kMinQuantizeStrength                  = 0;
+const uint8_t kMaxQuantizeStrength                  = 100;
+const uint8_t kQuantizeStrengthStep                 = 5;
+const uint8_t kMaxRhythmTab                         = 4;  // TEMPO, MEASURE, BAR, QUANTIZE and the QUANTIZE STRENGTH
 
 const uint8_t kInitialTempo                         = 120;
 const uint8_t kInitialMeasure                       = 4;
 const uint8_t kInitialBar                           = 4;
-const uint8_t kInitialQuantize                      = 2;
+const uint8_t kInitialQuantize                      = kQuantizeGridDefault;
 
 const uint16_t kMeasureInterval                     = 800;
 const uint16_t kMeasureHalfInterval                 = kMeasureInterval / 2;
@@ -2267,26 +2314,12 @@ const uint32_t kClockLockMinPeriodUs                = 40;      // sequencer time
 const uint32_t kClockLockMaxPeriodUs                = 60000;   // (TIM15 counts microseconds, 16 bits)
 const uint16_t kMinSongInterval                     = 800;
 const uint16_t kMaxSongInterval                     = 64000;
-const float kQuantizeInterval[]                     = {50, 100, 200, 400, 800, 1600, 3200};
 
 const uint16_t kSecondsinOneMinute                  = 60;
 const uint32_t kMicroSecondsinOneSecond             = 1000000;
 const uint32_t kMicroSecondsinOneMinute             = 60000000;
 
 /*----------------------------------------------------------------------------*/
-
-struct QuantizeData {
-    char nameLongR[11];
-};
-
-const struct QuantizeData kQuantizeDataLibrary[] = {
-    {"      1:64"}, 
-    {"      1:32"}, 
-    {"      1:16"}, 
-    {"       1:8"}, 
-    {"       1:4"}, 
-    {"       1:2"}, 
-    {"       1:1"}};
 
 /*----------------------------------------------------------------------------*/
 
@@ -2295,6 +2328,7 @@ struct Rhythm {
     uint8_t measure                                 = kInitialMeasure;
     uint8_t bar                                     = kInitialBar;
     uint8_t quantize                                = kInitialQuantize;
+    uint8_t quantizeStrength                        = kQuantizeStrengthDefault;  // how far a recorded hit moves to its grid point (Quantize.h)
     uint8_t measureTotal                            = kInitialMeasure * kInitialBar;
 
     bool measureLock                                = true;
@@ -2622,12 +2656,17 @@ struct Lpf {
         float cosOmega = cosFast(normFreq);
         float alpha = sinOmega / (2.0f * Q);
         float norm = 1.0f / (1.0f + alpha);
-        
-        a0 = ((1.0f - cosOmega) * 0.5f) * norm;
-        a1 = (1.0f - cosOmega) * norm;
-        a2 = ((1.0f - cosOmega) * 0.5f) * norm;
-        b1 = (-2.0f * cosOmega) * norm;
-        b2 = (1.0f - alpha) * norm;
+
+        const float n0 = ((1.0f - cosOmega) * 0.5f) * norm;
+        const float n1 = (1.0f - cosOmega) * norm;
+        const float nb1 = (-2.0f * cosOmega) * norm;
+        const float nb2 = (1.0f - alpha) * norm;
+        IrqGuard guard;  // the audio interrupt reads the five together
+        a0 = n0;
+        a1 = n1;
+        a2 = n0;
+        b1 = nb1;
+        b2 = nb2;
     }
 };
 
@@ -2922,6 +2961,7 @@ struct Filter {
         BiquadCoef first, second;
         const uint8_t count = filterDesign(type, slope, (float)kFilterFrequencyDataLibrary[frequency].data, kFilterResonanceDataLibrary[resonance].data,
                                            AUDIO_SAMPLE_RATE, first, second);
+        IrqGuard guard;  // the audio interrupt reads all of them in one block
         b0 = first.b0;
         b1 = first.b1;
         b2 = first.b2;
@@ -3268,11 +3308,13 @@ struct Eq {
 
         float invA0 = 1.0f / a0_tmp;
 
-        filter.b0 = b0_tmp * invA0;
-        filter.b1 = b1_tmp * invA0;
-        filter.b2 = b2_tmp * invA0;
-        filter.a1 = a1_tmp * invA0;
-        filter.a2 = a2_tmp * invA0;
+        const float nb0 = b0_tmp * invA0, nb1 = b1_tmp * invA0, nb2 = b2_tmp * invA0, na1 = a1_tmp * invA0, na2 = a2_tmp * invA0;
+        IrqGuard guard;  // the audio interrupt reads the five together
+        filter.b0 = nb0;
+        filter.b1 = nb1;
+        filter.b2 = nb2;
+        filter.a1 = na1;
+        filter.a2 = na2;
     }
 
     void cleanMemory() {
@@ -3290,8 +3332,8 @@ struct Eq {
             filterPeak[i].x2 = 0;
             filterPeak[i].y1 = 0;
             filterPeak[i].y2 = 0;
-            for (uint8_t k = 0; k < 6; k++) right[k] = EqState();
-    }
+        }
+        for (uint8_t k = 0; k < 6; k++) right[k] = EqState();  // the right channel's history
     }
 };
 
@@ -3832,9 +3874,12 @@ struct Flanger {
 
         // The LFO range is limited by the width parameter and buffer size constraints.
         shiftMax = (width * (float)lag);
-        
-        // Ensure shiftMax doesn't exceed buffer limits
-        if (shiftMax > (float)(kFlangerBufferSize - 2)) shiftMax = (float)(kFlangerBufferSize - 2);
+
+        // The delay is lag + shift, so the shift has only what the buffer holds beyond the lag (it was
+        // limited to the whole buffer: at TIME 5 ms and WIDTH 100 the read head ran past it and wrapped).
+        float room = (float)(kFlangerBufferSize - 2) - (float)lag;
+        if (room < 0.0f) room = 0.0f;
+        if (shiftMax > room) shiftMax = room;
         
         shiftInc = (shiftMax * shiftFreq) / (float)AUDIO_SAMPLE_RATE;
     }
@@ -4687,11 +4732,15 @@ struct Overdrive {
         float K = tanf(M_PI * tone / (float)AUDIO_SAMPLE_RATE);
         float norm = 1.0f / (1.0f + K / Q + K * K);
 
-        a0 = K * K * norm;
-        a1 = 2.0f * a0;
-        a2 = a0;
-        b1 = 2.0f * (K * K - 1.0f) * norm;
-        b2 = (1.0f - K / Q + K * K) * norm;
+        const float n0 = K * K * norm;
+        const float nb1 = 2.0f * (K * K - 1.0f) * norm;
+        const float nb2 = (1.0f - K / Q + K * K) * norm;
+        IrqGuard guard;  // the audio interrupt reads the five together
+        a0 = n0;
+        a1 = 2.0f * n0;
+        a2 = n0;
+        b1 = nb1;
+        b2 = nb2;
     }
 
     void cleanMemory() {
@@ -4930,11 +4979,15 @@ struct Distortion {
         float K = tanf(M_PI * tone / (float)AUDIO_SAMPLE_RATE);
         float norm = 1.0f / (1.0f + K / Q + K * K);
 
-        a0 = K * K * norm;
-        a1 = 2.0f * a0;
-        a2 = a0;
-        b1 = 2.0f * (K * K - 1.0f) * norm;
-        b2 = (1.0f - K / Q + K * K) * norm;
+        const float n0 = K * K * norm;
+        const float nb1 = 2.0f * (K * K - 1.0f) * norm;
+        const float nb2 = (1.0f - K / Q + K * K) * norm;
+        IrqGuard guard;  // the audio interrupt reads the five together
+        a0 = n0;
+        a1 = 2.0f * n0;
+        a2 = n0;
+        b1 = nb1;
+        b2 = nb2;
     }
 
     void cleanMemory() {
@@ -6763,6 +6816,14 @@ struct BeatPlayData {
     uint8_t directionPhase;
 
     MixerInMode mixerInMode;
+
+    // GEN (Generator.h): a generator note instead of a sample. genType 0 = a sample.
+    uint8_t genType;
+    uint8_t genShape;                               // the sweep shape (the layer's DIRECTION)
+    bool genStart;                                  // the audio code starts the voice at the first block
+    float genRatio;                                 // the PITCH factor
+    float genOctaves;                               // SWEEP in octaves
+    uint32_t genSeed;
 };
 
 struct LayerPlayData {

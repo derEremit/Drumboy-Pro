@@ -10,6 +10,7 @@
 #include <cstring>
 #include <algorithm>
 #include <random>
+#include <vector>
 
 #include "Euclid.h"
 
@@ -225,11 +226,137 @@ static void testAccents() {
     CHECK(flat && out.lastActiveBeatNum == 9, "without accents every hit is FLAT");
 }
 
+static void testSettings() {
+    // Defaults, as the page started before.
+    EuclidSettings d;
+    CHECK(d.steps == 16 && d.hits == 4 && d.rotate == 0 && d.grid == 2 && d.merge == 0 && d.accents == 0, "defaults");
+
+    // Clamping brings every field into range.
+    EuclidSettings w;
+    w.steps = 0;
+    w.hits = 9;
+    w.rotate = 9;
+    w.accents = 9;
+    w.grid = 200;
+    w.merge = 7;
+    EuclidSettings c = euclidSettingsClamp(w, 7, 2);
+    CHECK(c.steps == 1 && c.hits == 1 && c.rotate == 0 && c.accents == 1 && c.grid == 2 && c.merge == 1, "clamped: %u %u %u %u %u %u", c.steps, c.hits, c.rotate, c.accents, c.grid, c.merge);
+    w = EuclidSettings();
+    w.steps = 99;
+    w.hits = 99;
+    c = euclidSettingsClamp(w, 7, 2);
+    CHECK(c.steps == kEuclidMaxSteps && c.hits == kEuclidMaxSteps, "steps and hits capped at %u", kEuclidMaxSteps);
+    w = EuclidSettings();
+    w.steps = 8;
+    w.hits = 5;
+    w.rotate = 7;
+    w.accents = 3;
+    w.grid = 6;
+    w.merge = 1;
+    c = euclidSettingsClamp(w, 7, 2);
+    CHECK(c.steps == 8 && c.hits == 5 && c.rotate == 7 && c.accents == 3 && c.grid == 6 && c.merge == 1, "a valid set is unchanged");
+
+    // A different accent count per layer survives a round trip through the block.
+    EuclidSettings sets[kEuclidFileLayers];
+    for (uint8_t i = 0; i < kEuclidFileLayers; i++) {
+        sets[i].steps = static_cast<uint8_t>(8 + i);
+        sets[i].hits = static_cast<uint8_t>(3 + i % 4);
+        sets[i].rotate = static_cast<uint8_t>(i % 3);
+        sets[i].accents = static_cast<uint8_t>(i % 3);
+        sets[i].grid = static_cast<uint8_t>(i % 7);
+        sets[i].merge = static_cast<uint8_t>(i & 1);
+    }
+    uint8_t block[kEuclidFileSize];
+    euclidWriteBlock(sets, block);
+    CHECK(kEuclidFileSize == 64 && block[0] == 'E' && block[1] == 'U' && block[2] == 'C' && block[3] == 1, "block header and size");
+    EuclidSettings back[kEuclidFileLayers];
+    CHECK(euclidReadBlock(back, block, kEuclidFileSize, 7, 2), "block reads");
+    bool same = true;
+    for (uint8_t i = 0; i < kEuclidFileLayers; i++) same = same && back[i].steps == sets[i].steps && back[i].hits == sets[i].hits && back[i].rotate == sets[i].rotate && back[i].accents == sets[i].accents && back[i].grid == sets[i].grid && back[i].merge == sets[i].merge;
+    CHECK(same, "every layer keeps its own set");
+    CHECK(back[0].accents != back[1].accents && back[1].accents != back[2].accents, "the accents differ by layer");
+
+    // Bad or missing blocks leave the sets alone.
+    EuclidSettings keep[kEuclidFileLayers];
+    keep[3].steps = 12;
+    uint8_t bad[kEuclidFileSize];
+    memcpy(bad, block, sizeof bad);
+    bad[0] = 'X';
+    CHECK(!euclidReadBlock(keep, bad, kEuclidFileSize, 7, 2) && keep[3].steps == 12, "wrong marker");
+    memcpy(bad, block, sizeof bad);
+    bad[3] = 2;
+    CHECK(!euclidReadBlock(keep, bad, kEuclidFileSize, 7, 2) && keep[3].steps == 12, "unknown version");
+    CHECK(!euclidReadBlock(keep, block, kEuclidFileSize - 1, 7, 2) && keep[3].steps == 12, "short block");
+    CHECK(!euclidReadBlock(keep, block, 0, 7, 2), "no block");
+    // Out-of-range bytes in a block are clamped, not trusted.
+    memcpy(bad, block, sizeof bad);
+    bad[4] = 200;
+    bad[5] = 200;
+    bad[6] = 200;
+    bad[7] = 200;
+    bad[8] = 200;
+    bad[9] = 200;
+    CHECK(euclidReadBlock(keep, bad, kEuclidFileSize, 7, 2) && keep[0].steps == kEuclidMaxSteps && keep[0].hits == kEuclidMaxSteps && keep[0].rotate == 0 && keep[0].grid == 2 && keep[0].accents == kEuclidMaxSteps && keep[0].merge == 1, "values from a file are clamped");
+
+    // The same pattern with different accents gives different beats on two layers.
+    Bank base, a, b;
+    beatListClear(base);
+    const uint32_t p = euclidPattern(8, 5, 0);
+    euclidApply(a, base, false, p, 8, 200, 1600, euclidAccents(8, 5, 0, 2));
+    euclidApply(b, base, false, p, 8, 200, 1600, euclidAccents(8, 5, 0, 4));
+    int ghostA = 0, ghostB = 0;
+    for (int16_t i = 0; i <= a.lastActiveBeatNum; i++) ghostA += (a.beatLibrary[i].getFillPattern() == 1);
+    for (int16_t i = 0; i <= b.lastActiveBeatNum; i++) ghostB += (b.beatLibrary[i].getFillPattern() == 1);
+    CHECK(ghostA == 3 && ghostB == 1, "2 accents leave 3 ghosts, 4 accents leave 1: %d %d", ghostA, ghostB);
+}
+
+// A triplet grid: step k of a pattern sits at the rounded k x period / 3, so three steps of 1:8T are exactly one
+// beat (no drift), and the grid list EUCLID offers is the eleven single grids.
+static void testTripletGrid() {
+    const QuantizeSpec t8 = quantizeSpec(9);  // 1:8T
+    Bank out, base;
+    const uint16_t song = 3200;
+    // E(3,8) = x..x..x. on 1:8T: hits at steps 0, 3, 6 of each cycle of 8 steps.
+    CHECK(euclidApply(out, base, false, euclidPattern(8, 3, 0), 8, t8, song) == 0, "fits");
+    std::vector<uint16_t> want;
+    for (uint32_t cycle = 0; (cycle * 800 + 1) / 3 < song; cycle += 8) {
+        for (uint32_t i : {0u, 3u, 6u}) {
+            const uint32_t at = ((cycle + i) * 800 + 1) / 3;
+            if (at < song) want.push_back(static_cast<uint16_t>(at));
+        }
+    }
+    std::vector<uint16_t> got;
+    for (int16_t i = 0; i <= out.lastActiveBeatNum; i++) got.push_back(out.beatLibrary[i].getStartInterval());
+    CHECK(got == want, "E(3,8) on 1:8T: %zu beats, expected %zu", got.size(), want.size());
+    CHECK((got.size() >= 4) && (got[0] == 0) && (got[1] == 800) && (got[2] == 1600) && (got[3] == 2133), "first hits 0, 800, 1600, 2133");
+    // Every step on 1:16T over a 4-beat song: 24 points, the last at 3066.
+    CHECK(euclidApply(out, base, false, euclidPattern(24, 24, 0), 24, quantizeSpec(8), song) == 0 && out.lastActiveBeatNum == 23, "24 steps of 1:16T");
+    CHECK(out.beatLibrary[23].getStartInterval() == 3067 || out.beatLibrary[23].getStartInterval() == 3066, "last 1:16T point: %u", out.beatLibrary[23].getStartInterval());
+    // A straight grid through the spec gives what the plain step gave.
+    Bank a, b;
+    euclidApply(a, base, false, euclidPattern(8, 5, 2), 8, quantizeSpec(2), 3200);
+    euclidApply(b, base, false, euclidPattern(8, 5, 2), 8, static_cast<uint16_t>(200), 3200);
+    bool same = a.lastActiveBeatNum == b.lastActiveBeatNum;
+    for (int16_t i = 0; same && i <= a.lastActiveBeatNum; i++) same = a.beatLibrary[i].getStartInterval() == b.beatLibrary[i].getStartInterval();
+    CHECK(same, "1:16 by grid or by step");
+    // The grids EUCLID offers: indices 0..10; a settings block with a mixed grid or OFF reads as the default.
+    CHECK(kEuclidGridCount == 11 && quantizeIsSingleGrid(0) && quantizeIsSingleGrid(kEuclidGridCount - 1) && !quantizeIsSingleGrid(kEuclidGridCount), "EUCLID offers exactly the single grids");
+    EuclidSettings w;
+    w.grid = 10;
+    CHECK(euclidSettingsClamp(w, kEuclidGridCount, 2).grid == 10, "1:4T is offered");
+    w.grid = 11;
+    CHECK(euclidSettingsClamp(w, kEuclidGridCount, 2).grid == 2, "a mixed grid is not: default");
+    w.grid = 13;
+    CHECK(euclidSettingsClamp(w, kEuclidGridCount, 2).grid == 2, "OFF is not: default");
+}
+
 int main() {
+    testSettings();
     testKnown();
     testProperties();
     testApply();
     testAccents();
+    testTripletGrid();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
