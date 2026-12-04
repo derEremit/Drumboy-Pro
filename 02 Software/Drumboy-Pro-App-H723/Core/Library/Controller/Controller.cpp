@@ -8497,7 +8497,7 @@ void Controller::lcd_drawSdDataIntro() {
 
     // 3. FIRMWARE VERSION (UI_REDESIGN.md 7d): centered between logo and SD text, GRAY_50, cleared with the SD text
     char version[24];
-    snprintf(version, sizeof(version), "V%u.%02u", (unsigned)kVersionMajor, (unsigned)kVersionMinor);  // e.g. "V1.10"
+    snprintf(version, sizeof(version), "V%u.%02ub", (unsigned)kVersionMajor, (unsigned)kVersionMinor);  // e.g. "V1.10b"
     lcd.setForeColor(GRAY_50);
     lcd.drawText(version, (uint16_t)strlen(version), 480, kSdVersionY);
 }
@@ -10421,7 +10421,7 @@ void Controller::lcd_drawAbout() {
 
     // 4. VALUES
     char v[kAboutRows * 2][24];
-    snprintf(v[0], sizeof(v[0]), "V%u.%02u", (unsigned)kVersionMajor, (unsigned)kVersionMinor);  // as on the boot screen; HARDWARE alike (user)
+    snprintf(v[0], sizeof(v[0]), "V%u.%02ub", (unsigned)kVersionMajor, (unsigned)kVersionMinor);  // as on the boot screen; HARDWARE alike (user)
     snprintf(v[1], sizeof(v[1]), "V%u.00", (unsigned)(kHwVersionBase + hwVersionId));  // measured at boot (hw_readVersion): V1.00 / V2.00 ...
     strcpy(v[2], "STM32H723 550MHZ");   // the rated clock (the PLL runs it at 544 MHz)
     strcpy(v[3], kHwRamPart[(hwVersionId == 0) ? 0 : 1]);  // SDR SDRAM has no ID to read: the part by hardware version

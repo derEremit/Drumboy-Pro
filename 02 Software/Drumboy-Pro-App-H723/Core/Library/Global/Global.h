@@ -25,7 +25,7 @@
 ////////////////////////////////////////////////////////////////////////////////
 
 const uint8_t kVersionMajor                         = 0x01;
-const uint8_t kVersionMinor                         = 10;     // "V1.10"
+const uint8_t kVersionMinor                         = 10;     // screen shows "V1.10b"; package header stays 1.10
 
 ////////////////////////////////////////////////////////////////////////////////
 /* DSP step 1: layer playback from SDRAM -------------------------------------*/
